@@ -1,6 +1,9 @@
 // 第十二轮：token 刷新边界 + 单飞缓存逻辑级验证（mock console 端点，不耗积分）
 import { DuMatePlugin } from "../index.mjs"
 
+const previousEnv = Object.fromEntries(["DUMATE_MIN_INTERVAL_MS", "DUMATE_DEVICE_ID", "DUMATE_FALLBACK_MODELS"].map(key => [key, process.env[key]]))
+Object.assign(process.env, { DUMATE_MIN_INTERVAL_MS: "0", DUMATE_DEVICE_ID: "", DUMATE_FALLBACK_MODELS: "" })
+
 const ok = (n, extra = "") => console.log(`  PASS ${n}${extra ? " · " + extra : ""}`)
 const fail = (n, e) => { console.error(`  FAIL ${n}:`, e?.message ?? e); process.exitCode = 1 }
 
@@ -120,4 +123,5 @@ try {
 } catch (e) { fail("空 token", e) }
 
 globalThis.fetch = realFetch
+for (const [key, value] of Object.entries(previousEnv)) value === undefined ? delete process.env[key] : process.env[key] = value
 console.log(process.exitCode ? "\n== 有失败项 ==" : "\n== 全部通过 ==")

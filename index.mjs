@@ -17,12 +17,13 @@
 //                 will NOT work); no DuMate install needed
 //   3. manual   — paste a "name=value; ..." cookie string directly
 
-import { createDecipheriv } from "node:crypto"
+import { createDecipheriv, randomUUID, randomBytes } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
-import { desktopUserDataDir } from "./paths.mjs"
+import { desktopUserDataDir, readDeviceId } from "./paths.mjs"
 import { loadModels } from "./models.mjs"
 import { normalizeReasoningBody } from "./reasoning.mjs"
+import { bareModelName, extractModelFromBody, replaceModelInBody, parseFallbackModels, extractRetryAfterSeconds, rewriteRateLimit429, createRateGuard } from "./rate-limit.mjs"
 
 const PROVIDER_ID = "dumate"
 const PROVIDER_NAME = "百度搭子 DuMate"
@@ -33,6 +34,9 @@ const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
+
+const CHAT_UA = "Go-http-client/1.1 ai-sdk/provider-utils/3.0.20 runtime/bun/1.3.14 DumateApp/1.0.100.585"
+const OWNED_HEADERS = ["authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "content-encoding", "user-agent", "cookie"]
 
 const TOKEN_TTL_MS = 60 * 60 * 1000 // refresh token hourly; server gives ~14h
 
@@ -321,6 +325,9 @@ async function fetchGatewayToken(cookieHeader) {
 // ---- Plugin ----------------------------------------------------------------
 
 export const DuMatePlugin = async (input = {}) => {
+  const rateGuard = createRateGuard()
+  let deviceId
+  const getCachedDeviceId = () => deviceId ??= readDeviceId()
   const consoleCookies = async (auth) => {
     if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) throw signInError(auth)
     return auth.cookies
@@ -441,34 +448,109 @@ export const DuMatePlugin = async (input = {}) => {
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
             bodyText = normalizeReasoningBody(bodyText)
-            let cred
-            try {
-              cred = await fetchGatewayToken(cookieHeaderOf(cookies))
-            } catch (e) {
+            const requestedModel = extractModelFromBody(bodyText)
+            const accountKey = auth.accountId || auth.name || "default"
+            const fallbackModels = parseFallbackModels()
+            const chooseFallback = (model) => fallbackModels.find((candidate) => bareModelName(candidate) !== bareModelName(model) && rateGuard.getCooldownRemainingMs(accountKey, candidate) === 0)
+            let effectiveModel = requestedModel
+            let usedFallback = false
+            const remainingMs = rateGuard.getCooldownRemainingMs(accountKey, effectiveModel)
+            if (remainingMs > 0) {
+              const fallback = chooseFallback(effectiveModel)
+              if (!fallback) return rateGuard.buildLocal429Response(effectiveModel, remainingMs)
+              effectiveModel = bareModelName(fallback)
+              bodyText = replaceModelInBody(bodyText, effectiveModel)
+              usedFallback = true
+            }
+            const cookieHeader = cookieHeaderOf(cookies)
+            const tokenErrorResponse = (e) => {
               const expired = e?.signIn === "expired"
               return new Response(
                 JSON.stringify({ error: { message: e?.message ?? String(e), type: expired ? "authentication_error" : "api_error" } }),
                 { status: expired ? 401 : 502, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": expired ? "expired" : "kept" } },
               )
             }
-            const headers = new Headers(init?.headers ?? req?.headers)
-            headers.set("Authorization", `Bearer ${cred.token}`)
-            headers.set("Content-Type", "application/json")
-            headers.delete("x-api-key")
-            headers.delete("content-length")
-            const res = await fetch(req ? req.url : input, {
-              ...init,
-              method: init?.method ?? req?.method ?? "POST",
-              headers,
-              body: bodyText,
-              redirect: "error",
+            let cred
+            try {
+              // Acquire outside the serial queue to preserve single-flight refresh.
+              cred = await fetchGatewayToken(cookieHeader)
+            } catch (e) {
+              return tokenErrorResponse(e)
+            }
+            const baseHeaders = new Headers(req?.headers)
+            new Headers(init?.headers).forEach((value, name) => baseHeaders.set(name, value))
+            const buildOutboundHeaders = (token) => {
+              const headers = new Headers(baseHeaders)
+              for (const name of [...OWNED_HEADERS, "x-dumate-account-id", "x-appbuilder-dumate-account-id", "x-dumate-device-id"]) headers.delete(name)
+              headers.set("Authorization", `Bearer ${token}`)
+              headers.set("User-Agent", CHAT_UA)
+              if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json")
+              headers.set("X-Dumate-Prd-Source", "personal")
+              if (auth.accountId) {
+                headers.set("X-Dumate-Account-Id", auth.accountId)
+                headers.set("X-Appbuilder-Dumate-Account-Id", auth.accountId)
+              }
+              const device = getCachedDeviceId()
+              if (device) headers.set("X-Dumate-Device-Id", device)
+              const requestId = randomUUID()
+              headers.set("X-Dumate-Request-Id", requestId)
+              headers.set("Baggage", `dumate.request_id=${requestId}${auth.accountId ? `,dumate.uid=${auth.accountId}` : ""}`)
+              headers.set("Traceparent", `00-${randomBytes(16).toString("hex")}-${randomBytes(8).toString("hex")}-01`)
+              return headers
+            }
+            let refreshed = false
+            const clearRefusedToken = () => {
+              if (tokenCache.get(cookieHeader)?.token === cred.token) tokenCache.delete(cookieHeader)
+            }
+            const send = (model) => rateGuard.enqueue(accountKey, model, async () => {
+              // An earlier queued request may have started this cooldown.
+              const remaining = rateGuard.getCooldownRemainingMs(accountKey, model)
+              if (remaining > 0) return rateGuard.buildLocal429Response(model, remaining)
+              const outbound = () => fetch(target.href, {
+                ...init,
+                method: init?.method ?? req?.method ?? "POST",
+                headers: buildOutboundHeaders(cred.token),
+                body: bodyText,
+                signal: init?.signal ?? req?.signal,
+                redirect: "error",
+              })
+              let res = await outbound()
+              if (res.status === 401 && !refreshed) {
+                refreshed = true
+                clearRefusedToken()
+                await res.body?.cancel()
+                try {
+                  cred = await fetchGatewayToken(cookieHeader)
+                } catch (e) {
+                  return tokenErrorResponse(e)
+                }
+                res = await outbound()
+              }
+              if (res.status === 401) {
+                clearRefusedToken()
+                await res.body?.cancel()
+                return new Response(
+                  JSON.stringify({ error: { message: "DuMate 登录已失效，请重新登录", type: "authentication_error" } }),
+                  { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } },
+                )
+              }
+              if (res.status === 429) {
+                const retrySecs = extractRetryAfterSeconds(res.headers)
+                rateGuard.record429(accountKey, model, retrySecs)
+                return rewriteRateLimit429(res, model, { retryAfterSecs: retrySecs })
+              }
+              return res
             })
-            if (res.status === 401) {
-              tokenCache.delete(cookieHeaderOf(cookies))
-              return new Response(
-                JSON.stringify({ error: { message: "DuMate gateway token 已失效并清除缓存，请重试或重新登录", type: "authentication_error" } }),
-                { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } },
-              )
+            let res = await send(effectiveModel)
+            if (res.status === 429 && !usedFallback) {
+              const fallback = chooseFallback(effectiveModel)
+              if (fallback) {
+                effectiveModel = bareModelName(fallback)
+                bodyText = replaceModelInBody(bodyText, effectiveModel)
+                await res.body?.cancel()
+                // Release the primary queue before acquiring a fallback queue.
+                res = await send(effectiveModel)
+              }
             }
             return res
           },
@@ -731,6 +813,9 @@ export const _internal = {
   extractCsrfToken,
   readDesktopLogin,
   desktopUserDataDir,
+  readDeviceId,
+  rewriteRateLimit429,
+  createRateGuard,
   iconFromPluginDir,
   iconFromDesktopApp,
   iconFromBundle,

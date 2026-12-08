@@ -3,11 +3,13 @@ import assert from "node:assert/strict"
 import { DuMatePlugin } from "../index.mjs"
 
 test("credentials are sent only to the official chat endpoint, without redirects", async () => {
-  const hooks = await DuMatePlugin()
-  const loader = await hooks.auth.loader(async () => ({ type: "oauth", cookies: [{ name: "bce-sessionid", value: "FAKE-SESSION", domain: ".baidu.com" }] }))
+  const previousEnv = Object.fromEntries(["DUMATE_MIN_INTERVAL_MS", "DUMATE_DEVICE_ID", "DUMATE_FALLBACK_MODELS"].map(key => [key, process.env[key]]))
+  Object.assign(process.env, { DUMATE_MIN_INTERVAL_MS: "0", DUMATE_DEVICE_ID: "", DUMATE_FALLBACK_MODELS: "" })
   const originalFetch = globalThis.fetch
   let calls = 0
   try {
+    const hooks = await DuMatePlugin()
+    const loader = await hooks.auth.loader(async () => ({ type: "oauth", cookies: [{ name: "bce-sessionid", value: "FAKE-SESSION", domain: ".baidu.com" }] }))
     globalThis.fetch = async (url, init) => {
       calls++
       assert.equal(init.redirect, "error")
@@ -34,5 +36,8 @@ test("credentials are sent only to the official chat endpoint, without redirects
       for (const r of [await loader.fetch(new Request(url, init)), await loader.fetch(url, init)]) assert.equal(r.status, 200)
     }
     assert.equal(calls, 9)
-  } finally { globalThis.fetch = originalFetch }
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(previousEnv)) value === undefined ? delete process.env[key] : process.env[key] = value
+  }
 })

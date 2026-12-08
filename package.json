@@ -10,6 +10,7 @@
     "models.mjs",
     "reasoning.mjs",
     "paths.mjs",
+    "rate-limit.mjs",
     "models.default.json",
     "icon.png",
     "README.md",

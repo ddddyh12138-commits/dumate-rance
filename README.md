@@ -7,8 +7,8 @@
 ## 安装与登录
 
 ```bash
-magpie plugin add github:RanceLee233/dumate-rance
-magpie plugin use github:RanceLee233/dumate-rance dumate
+magpie plugin add github:ddddyh12138-commits/dumate-rance
+magpie plugin use github:ddddyh12138-commits/dumate-rance dumate
 magpie plugin login dumate
 ```
 
@@ -71,6 +71,14 @@ magpie model spec dumate/deepseek-v41-flash --reasoning auto
 
 ## 登录、请求与隐私
 
+聊天请求按账号和模型分别排队、节流。上游返回 429 时保留状态码，将毫秒等待头转换为标准 `Retry-After`，并在错误消息中标明模型，供 Magpie 识别模型级冷却。冷却期间在本地拦截该模型，避免重复请求延长惩罚窗口；本地隔离不能解除百度服务端真正的账号级限流。
+
+可选环境变量（须对运行 Magpie 的进程可见；桌面应用不一定继承终端变量）：
+
+- `DUMATE_MIN_INTERVAL_MS`：同账号同模型的最小请求间隔，默认 `3000` 毫秒，设为 `0` 关闭间隔等待；请求仍串行执行。
+- `DUMATE_FALLBACK_MODELS`：逗号分隔的备用模型列表，例如 `glm-54,qwen4-max`。默认关闭；配置后，当前模型冷却或返回 429 时最多换用一个未冷却的备用模型。启用后实际回答可能来自备用模型，权限和积分消耗以该模型为准。
+- `DUMATE_DEVICE_ID`：可选的真实设备 ID。未设置时只读桌面数据目录中的 `qianfan_desk_xdg/data/sts/device_id.json`，仅发送格式合法的值；显式留空或格式无效时不发送设备头，也不读取该文件。不会生成或伪造设备 ID。
+
 沿用上游的三种方式：桌面登录态、浏览器登录后手动复制请求头 Cookie、直接粘贴 Cookie。浏览器方式需要完整请求头 Cookie；`document.cookie` 无法读取 httpOnly 字段。请只在本机 magpie 的登录界面操作，不要把 Cookie 发给维护者或贴进工单。
 
 magpie 将登录态保存到自己的 `plugin-auth.json`；本插件不另存认证快照。Cookie 用于百度官方控制台的 token/积分接口，换取的 token 用于 `https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions`。聊天请求只允许该地址并拒绝重定向。不会向作者服务器上传凭证或对话，也不会调用配置里的 `127.0.0.1` 代理地址。
@@ -87,7 +95,7 @@ Node.js 20+ 或 Bun，无需安装依赖：
 npm test
 ```
 
-离线测试涵盖跨平台路径、当前账号选择、加密登录读取、模型字段和 1M 长度、快照回退、凭证隔离、请求地址约束、四档推理映射和 token 生命周期。不联网、不领取积分、不调用真实模型。
+离线测试涵盖跨平台路径、当前账号选择、加密登录读取、模型字段和 1M 长度、快照回退、凭证隔离、请求地址约束、四档推理映射、token 生命周期、401 刷新、429 模型冷却与备用模型、并发节流以及桌面请求头。不联网、不领取积分、不调用真实模型。
 
 反馈请提供操作系统、DuMate/magpie 版本及已脱敏的错误信息；不要附 `auth.json`、`.cookie-key`、`plugin-auth.json` 或进程环境变量。
 
