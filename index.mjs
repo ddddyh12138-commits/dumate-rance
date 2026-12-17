@@ -326,6 +326,7 @@ async function fetchGatewayToken(cookieHeader) {
 
 export const DuMatePlugin = async (input = {}) => {
   const rateGuard = createRateGuard()
+  let catalog = {}
   let deviceId
   const getCachedDeviceId = () => deviceId ??= readDeviceId()
   const consoleCookies = async (auth) => {
@@ -346,6 +347,7 @@ export const DuMatePlugin = async (input = {}) => {
 
   return {
     config: async (config) => {
+      catalog = loadModels({ stateDir: input.directory })
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
       config.provider[PROVIDER_ID] = {
@@ -367,7 +369,7 @@ export const DuMatePlugin = async (input = {}) => {
               },
             ]),
           ),
-          ...loadModels({ stateDir: input.directory }),
+          ...catalog,
           ...(was.models ?? {}),
         },
       }
@@ -447,17 +449,22 @@ export const DuMatePlugin = async (input = {}) => {
             }
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
-            bodyText = normalizeReasoningBody(bodyText)
+            if (bodyText instanceof ArrayBuffer || ArrayBuffer.isView(bodyText)) bodyText = new TextDecoder().decode(bodyText)
+            const startedAt = Date.now()
+            const signal = init?.signal ?? req?.signal
+            signal?.throwIfAborted()
             const requestedModel = extractModelFromBody(bodyText)
             const accountKey = auth.accountId || auth.name || "default"
             const fallbackModels = parseFallbackModels()
-            const chooseFallback = (model) => fallbackModels.find((candidate) => bareModelName(candidate) !== bareModelName(model) && rateGuard.getCooldownRemainingMs(accountKey, candidate) === 0)
+            const denied = () => Response.json({ error: { code: "model_access_denied", type: "invalid_request_error", message: "DuMate 模型无权访问，已暂停重复请求 60 秒，请检查模型权限" } }, { status: 403 })
+            if (rateGuard.isDenied(accountKey, requestedModel)) return denied()
+            const chooseFallback = (model) => !rateGuard.isUserLimit(accountKey, model) && fallbackModels.find((candidate) => bareModelName(candidate) !== bareModelName(model) && !rateGuard.isDenied(accountKey, candidate) && rateGuard.getCooldownRemainingMs(accountKey, candidate) === 0)
             let effectiveModel = requestedModel
             let usedFallback = false
             const remainingMs = rateGuard.getCooldownRemainingMs(accountKey, effectiveModel)
             if (remainingMs > 0) {
               const fallback = chooseFallback(effectiveModel)
-              if (!fallback) return rateGuard.buildLocal429Response(effectiveModel, remainingMs)
+              if (!fallback) return rateGuard.buildLocal429Response(effectiveModel, remainingMs, accountKey)
               effectiveModel = bareModelName(fallback)
               bodyText = replaceModelInBody(bodyText, effectiveModel)
               usedFallback = true
@@ -504,14 +511,16 @@ export const DuMatePlugin = async (input = {}) => {
             }
             const send = (model) => rateGuard.enqueue(accountKey, model, async () => {
               // An earlier queued request may have started this cooldown.
+              if (rateGuard.isDenied(accountKey, model)) return denied()
               const remaining = rateGuard.getCooldownRemainingMs(accountKey, model)
-              if (remaining > 0) return rateGuard.buildLocal429Response(model, remaining)
+              if (remaining > 0) return rateGuard.buildLocal429Response(model, remaining, accountKey)
+              const prepared = normalizeReasoningBody(bodyText, catalog)
               const outbound = () => fetch(target.href, {
                 ...init,
                 method: init?.method ?? req?.method ?? "POST",
                 headers: buildOutboundHeaders(cred.token),
-                body: bodyText,
-                signal: init?.signal ?? req?.signal,
+                body: prepared,
+                signal,
                 redirect: "error",
               })
               let res = await outbound()
@@ -535,12 +544,17 @@ export const DuMatePlugin = async (input = {}) => {
                 )
               }
               if (res.status === 429) {
-                const retrySecs = extractRetryAfterSeconds(res.headers)
-                rateGuard.record429(accountKey, model, retrySecs)
-                return rewriteRateLimit429(res, model, { retryAfterSecs: retrySecs })
+                const retrySecs = extractRetryAfterSeconds(res.headers) || 60
+                const rewritten = await rewriteRateLimit429(res, model, { retryAfterSecs: retrySecs })
+                rateGuard.record429(accountKey, model, retrySecs, rewritten.headers.get("X-Dumate-Limit-Scope") === "user")
+                return rewritten
+              }
+              if (res.status === 403) {
+                const text = await res.clone().text()
+                if (/model_access_denied/i.test(text)) rateGuard.recordDenied(accountKey, model)
               }
               return res
-            })
+            }, signal, startedAt)
             let res = await send(effectiveModel)
             if (res.status === 429 && !usedFallback) {
               const fallback = chooseFallback(effectiveModel)

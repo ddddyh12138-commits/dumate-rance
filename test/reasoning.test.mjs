@@ -21,3 +21,28 @@ test("encoded request bodies receive the same mapping without changing tools or 
     assert.deepEqual(mapped.tools, request.tools)
   }
 })
+
+test("switchable model controls survive catalog serialization without private fields", async () => {
+  const {importModels} = await import("../models.mjs")
+  const input = {
+    "qwen4-max": {mode:"switchable", secret:"never-saved"},
+    "kimi-k31": {mode:"switchable", levels:["low","medium","high"]},
+    "glm-53": {mode:"always",levels:["low","high"]},
+    "never": {mode:"never"},
+  }
+  const models = Object.fromEntries(Object.entries(input).map(([id,thinking])=>[id,{id,thinking,limit:{context:1000,output:100}}]))
+  const load = models => importModels({provider:{QianfanPersonalQuota:{models}}}).models
+  const catalog = load(JSON.parse(JSON.stringify(load(models))))
+  assert.doesNotMatch(JSON.stringify(catalog),/never-saved/)
+  assert.equal(catalog["qwen4-max"].reasoning,true)
+  assert.deepEqual(Object.keys(catalog["qwen4-max"].variants),["none","low","high"])
+  const map = (model, reasoning_effort, extra={}) => JSON.parse(normalizeReasoningBody(JSON.stringify({model,reasoning_effort,...extra}),catalog))
+  assert.equal(map("qwen4-max","low").enable_thinking,false)
+  assert.equal(map("qwen4-max","low",{enable_thinking:true}).enable_thinking,true)
+  assert.equal(map("qwen4-max","high").thinking.type,"enabled")
+  assert.equal(map("qwen4-max","none").reasoning_effort,undefined)
+  assert.equal(map("kimi-k31","low").reasoning_effort,"low")
+  assert.equal(map("kimi-k31","none").enable_thinking,false)
+  assert.equal(map("glm-53","none").thinking,undefined)
+  assert.equal(map("never","high").reasoning_effort,undefined)
+})

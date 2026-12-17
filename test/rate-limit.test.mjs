@@ -337,3 +337,90 @@ test("opposing fallback requests release primary queues before acquiring backup 
     assert.ok(calls.chats.length >= 2 && calls.chats.length <= 4)
   }, { fallback: "a,b" })
 })
+
+test("user limits preserve scope and never trigger an automatic model switch", async () => {
+  await withGateway(async ({send, setChat, calls}) => {
+    setChat(() => Response.json({error:{code:"user_rate_limit_exceeded",message:"quota"}}, {status:429}))
+    for (let i=0; i<2; i++) {
+      const r = await send()
+      assert.equal(r.status,429)
+      assert.equal(r.headers.get("X-Dumate-Limit-Scope"),"user")
+      assert.ok(Number(r.headers.get("retry-after")) >= 60)
+      const body = await r.json()
+      assert.equal(body.error.code,"user_rate_limit_exceeded")
+      assert.doesNotMatch(body.error.message,/其它模型不受影响/)
+    }
+    assert.equal(calls.chats.length,1)
+  }, {fallback:"backup"})
+})
+
+test("403 access denial is cached only for that model and never retried", async () => {
+  await withGateway(async ({send, setChat, calls}) => {
+    setChat(() => Response.json({error:{code:"model_access_denied"}}, {status:403}))
+    assert.equal((await send()).status,403)
+    assert.equal((await send()).status,403)
+    assert.equal(calls.chats.length,1)
+    assert.equal((await send("other")).status,403)
+    assert.equal(calls.chats.length,2)
+  }, {fallback:"backup"})
+})
+
+test("pacing counts request duration and skips waits for queued cooldowns", async () => {
+  const {createRateGuard} = await rate()
+  let clock = 0
+  const guard = createRateGuard({minIntervalMs:3000,now:()=>clock,sleep:async ms=>{clock+=ms}})
+  await guard.enqueue("a","m",async()=>{clock+=4000})
+  await guard.enqueue("a","m",async()=>{guard.record429("a","m",20)})
+  for(let i=0;i<3;i++) await guard.enqueue("a","m",async()=>guard.getCooldownRemainingMs("a","m"))
+  assert.equal(clock,4000)
+})
+
+test("SSE holds the queue through cancellation and queued abort is immediate", {timeout:2000}, async () => {
+  await withGateway(async ({send,setChat,calls})=>{
+    let cancelled = false
+    setChat(()=>new Response(new ReadableStream({cancel(){cancelled=true}}),{headers:{"content-type":"text/event-stream"}}))
+    const first = await send()
+    const controller = new AbortController()
+    const aborted = send("primary",{signal:controller.signal})
+    const next = send()
+    await new Promise(resolve=>setImmediate(resolve))
+    controller.abort()
+    await assert.rejects(aborted,{name:"AbortError"})
+    assert.equal(calls.chats.length,1)
+    await first.body.cancel()
+    assert.equal(cancelled,true)
+    await (await next).body.cancel()
+    assert.equal(calls.chats.length,2)
+  })
+})
+
+test("fallback uses original reasoning effort and byte bodies retain model identity", async () => {
+  await withGateway(async ({send,setChat,calls})=>{
+    setChat(({body})=>body.model==="deepseek-v41-flash"?Response.json({error:{message:"model quota"}},{status:429}):Response.json({ok:true}))
+    const body = new TextEncoder().encode(JSON.stringify({model:"deepseek-v41-flash",reasoning_effort:"low"}))
+    assert.equal((await send("primary",{body})).status,200)
+    assert.equal(calls.chats[0].body.reasoning_effort,"high")
+    assert.equal(calls.chats[1].body.enable_thinking,false)
+  },{fallback:"qwen4-max"})
+})
+
+test("timing diagnostics preserve split SSE frames and omit content", async () => {
+  const restore = saveEnv({DUMATE_TIMINGS:"1"})
+  const original = console.error
+  const logs=[]
+  console.error=(...parts)=>logs.push(parts.join(" "))
+  try {
+    await withGateway(async ({send,setChat})=>{
+      const data = ["reasoning_content","content"].map(key=>"data: "+JSON.stringify({choices:[{delta:{[key]:"private text"}}]})+"\n\n").join("")
+      setChat(()=>new Response(new ReadableStream({start(c){
+        for(const piece of [data.slice(0,12),data.slice(12)]) c.enqueue(new TextEncoder().encode(piece))
+        c.close()
+      }}),{headers:{"content-type":"text/event-stream"}}))
+      assert.equal(await (await send()).text(),data)
+      assert.equal(await (await send()).text(),data)
+    })
+    assert.match(logs[0],/firstReasoningMs/)
+    assert.match(logs[0],/firstTextMs/)
+    assert.doesNotMatch(logs.join(" "),/private text|FAKE/)
+  } finally {console.error=original;restore()}
+})

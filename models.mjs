@@ -36,13 +36,21 @@ export function importModels(config) {
     if (!positive(context) || !positive(output)) continue
     const input = modalities(value.modalities?.input)
     if (!input.includes("text")) continue
+    const mode = value.thinking?.mode
+    const levels = Array.isArray(value.thinking?.levels)
+      ? value.thinking.levels.filter(v => ["low", "medium", "high", "max"].includes(v)) : []
+    const known = ["switchable", "always", "never"].includes(mode)
+    const variants = id === "deepseek-v41-flash" ? ["none", "low", "high", "max"]
+      : mode === "switchable" ? ["none", ...(levels.length ? levels : id === "qwen4-max" ? ["low", "high"] : ["high"])]
+      : mode === "always" ? levels : []
     models[key] = {
       id,
       name: key === id ? key : `${key} (API: ${id})`,
       limit: { context, output },
       tool_call: value.tool_call !== false,
-      reasoning: id === "deepseek-v41-flash" || value.reasoning === true || value.capabilities?.reasoning === true,
-      ...(id === "deepseek-v41-flash" ? { variants: { none: {}, low: {}, high: {}, max: {} } } : {}),
+      reasoning: known ? mode !== "never" : id === "deepseek-v41-flash" || value.reasoning === true || value.capabilities?.reasoning === true,
+      ...(known ? { thinking: { mode, levels } } : {}),
+      ...(variants.length ? { variants: Object.fromEntries(variants.map(level => [level, {}])) } : {}),
       attachment: input.some((x) => x !== "text"),
       modalities: { input, output: ["text"] },
     }
