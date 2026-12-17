@@ -22,8 +22,8 @@ import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 import { desktopUserDataDir, readDeviceId } from "./paths.mjs"
 import { loadModels } from "./models.mjs"
-import { normalizeReasoningBody } from "./reasoning.mjs"
-import { bareModelName, extractModelFromBody, replaceModelInBody, parseFallbackModels, extractRetryAfterSeconds, rewriteRateLimit429, createRateGuard } from "./rate-limit.mjs"
+import { prepareChat } from "./reasoning.mjs"
+import { bareModelName, parseFallbackModels, extractRetryAfterSeconds, rewriteRateLimit429, createRateGuard } from "./rate-limit.mjs"
 
 const PROVIDER_ID = "dumate"
 const PROVIDER_NAME = "百度搭子 DuMate"
@@ -449,11 +449,11 @@ export const DuMatePlugin = async (input = {}) => {
             }
             let bodyText = init?.body
             if (bodyText === undefined && req) bodyText = await req.clone().text()
-            if (bodyText instanceof ArrayBuffer || ArrayBuffer.isView(bodyText)) bodyText = new TextDecoder().decode(bodyText)
             const startedAt = Date.now()
             const signal = init?.signal ?? req?.signal
             signal?.throwIfAborted()
-            const requestedModel = extractModelFromBody(bodyText)
+            const chat = prepareChat(bodyText, catalog)
+            const requestedModel = chat.model
             const accountKey = auth.accountId || auth.name || "default"
             const fallbackModels = parseFallbackModels()
             const denied = () => Response.json({ error: { code: "model_access_denied", type: "invalid_request_error", message: "DuMate 模型无权访问，已暂停重复请求 60 秒，请检查模型权限" } }, { status: 403 })
@@ -466,7 +466,6 @@ export const DuMatePlugin = async (input = {}) => {
               const fallback = chooseFallback(effectiveModel)
               if (!fallback) return rateGuard.buildLocal429Response(effectiveModel, remainingMs, accountKey)
               effectiveModel = bareModelName(fallback)
-              bodyText = replaceModelInBody(bodyText, effectiveModel)
               usedFallback = true
             }
             const cookieHeader = cookieHeaderOf(cookies)
@@ -514,7 +513,7 @@ export const DuMatePlugin = async (input = {}) => {
               if (rateGuard.isDenied(accountKey, model)) return denied()
               const remaining = rateGuard.getCooldownRemainingMs(accountKey, model)
               if (remaining > 0) return rateGuard.buildLocal429Response(model, remaining, accountKey)
-              const prepared = normalizeReasoningBody(bodyText, catalog)
+              const prepared = chat.forModel(model)
               const outbound = () => fetch(target.href, {
                 ...init,
                 method: init?.method ?? req?.method ?? "POST",
@@ -560,7 +559,6 @@ export const DuMatePlugin = async (input = {}) => {
               const fallback = chooseFallback(effectiveModel)
               if (fallback) {
                 effectiveModel = bareModelName(fallback)
-                bodyText = replaceModelInBody(bodyText, effectiveModel)
                 await res.body?.cancel()
                 // Release the primary queue before acquiring a fallback queue.
                 res = await send(effectiveModel)

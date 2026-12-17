@@ -37,7 +37,7 @@ test("switchable model controls survive catalog serialization without private fi
   assert.equal(catalog["qwen4-max"].reasoning,true)
   assert.deepEqual(Object.keys(catalog["qwen4-max"].variants),["none","low","high"])
   const map = (model, reasoning_effort, extra={}) => JSON.parse(normalizeReasoningBody(JSON.stringify({model,reasoning_effort,...extra}),catalog))
-  assert.equal(map("qwen4-max","low").enable_thinking,false)
+  assert.equal(map("qwen4-max","low").enable_thinking,true)
   assert.equal(map("qwen4-max","low",{enable_thinking:true}).enable_thinking,true)
   assert.equal(map("qwen4-max","high").thinking.type,"enabled")
   assert.equal(map("qwen4-max","none").reasoning_effort,undefined)
@@ -45,4 +45,28 @@ test("switchable model controls survive catalog serialization without private fi
   assert.equal(map("kimi-k31","none").enable_thinking,false)
   assert.equal(map("glm-53","none").thinking,undefined)
   assert.equal(map("never","high").reasoning_effort,undefined)
+})
+
+test("Qwen history trimming never removes tool turns or edits an active answer", () => {
+  const messages = [
+    {role:"assistant", content:"running", tool_calls:[{id:"1"}], reasoning_content:"keep"},
+    {role:"user", content:"continue"},
+    {role:"assistant", content:"", reasoning_content:"incomplete"},
+    {role:"user", content:"continue"},
+    {role:"assistant", content:"answer", reasoning_content:"active"},
+  ]
+  const original = process.env.DUMATE_KEEP_PAST_REASONING
+  try {
+    process.env.DUMATE_KEEP_PAST_REASONING = "0"
+    const body = JSON.stringify({model:"qwen4-max",messages})
+    assert.equal(normalizeReasoningBody(body),body)
+    messages.push({role:"user", content:"next"})
+    const next = JSON.stringify({model:"qwen4-max",messages})
+    assert.equal(JSON.parse(normalizeReasoningBody(next)).messages[4].reasoning_content,undefined)
+    process.env.DUMATE_KEEP_PAST_REASONING = "1"
+    assert.equal(normalizeReasoningBody(next),next)
+  } finally {
+    if (original === undefined) delete process.env.DUMATE_KEEP_PAST_REASONING
+    else process.env.DUMATE_KEEP_PAST_REASONING = original
+  }
 })

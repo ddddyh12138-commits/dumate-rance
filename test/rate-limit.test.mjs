@@ -400,7 +400,7 @@ test("fallback uses original reasoning effort and byte bodies retain model ident
     const body = new TextEncoder().encode(JSON.stringify({model:"deepseek-v41-flash",reasoning_effort:"low"}))
     assert.equal((await send("primary",{body})).status,200)
     assert.equal(calls.chats[0].body.reasoning_effort,"high")
-    assert.equal(calls.chats[1].body.enable_thinking,false)
+    assert.equal(calls.chats[1].body.enable_thinking,true)
   },{fallback:"qwen4-max"})
 })
 
@@ -423,4 +423,52 @@ test("timing diagnostics preserve split SSE frames and omit content", async () =
     assert.match(logs[0],/firstTextMs/)
     assert.doesNotMatch(logs.join(" "),/private text|FAKE/)
   } finally {console.error=original;restore()}
+})
+
+test("Qwen tool continuations retain active reasoning and visible code, including fallback", async () => {
+  const restore = saveEnv({ DUMATE_KEEP_PAST_REASONING: "0" })
+  try {
+    await withGateway(async ({ send, setChat, calls }) => {
+      const messages = [
+        { role: "user", content: "write code" },
+        { role: "assistant", content: "const answer = 42", reasoning_content: "past".repeat(5000) },
+        { role: "user", content: "run tests" },
+        { role: "assistant", content: "", reasoning_content: "active", tool_calls: [{ id: "a", type: "function", function: { name: "run", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "a", content: "passed" },
+      ]
+      const request = { model: "qwen4-max", messages, reasoning_effort: "low", tools: [{type:"function",function:{name:"run"}}] }
+      const body = JSON.stringify(request)
+      setChat(({body}) => body.model === "qwen4-max"
+        ? Response.json({error:{message:"model quota"}}, {status:429})
+        : Response.json({ok:true}))
+      assert.equal((await send("qwen4-max", {body})).status, 200)
+      const [primary, backup] = calls.chats.map(x => x.body)
+      assert.equal(primary.enable_thinking, true)
+      assert.equal(primary.thinking.type, "enabled")
+      assert.equal(primary.reasoning_effort, undefined)
+      assert.deepEqual(primary.tools, request.tools)
+      assert.deepEqual(primary.messages[1], {role:"assistant", content:"const answer = 42"})
+      assert.deepEqual(primary.messages.slice(2), messages.slice(2))
+      assert.deepEqual(backup, {...request, model:"backup"})
+    }, { fallback:"backup" })
+  } finally { restore() }
+})
+
+test("split terminal event releases queue without waiting for TCP close", {timeout:2000}, async () => {
+  await withGateway(async ({send, setChat, calls}) => {
+    const pieces = ['data: {"content":"[DONE]"}\r\n\r\n', 'data: [DO', 'NE]\r\n', '\r\n']
+    let cancelled = 0
+    setChat(() => new Response(new ReadableStream({
+      start(controller) {
+        for (const piece of pieces) controller.enqueue(new TextEncoder().encode(piece))
+      },
+      cancel() { cancelled++ },
+    }), {headers:{"content-type":"text/event-stream"}}))
+    const first = await send("qwen4-max")
+    const next = send("qwen4-max")
+    assert.equal(await first.text(), pieces.join(""))
+    assert.equal(await (await next).text(), pieces.join(""))
+    assert.equal(calls.chats.length, 2)
+    assert.equal(cancelled, 2)
+  })
 })

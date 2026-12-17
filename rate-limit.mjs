@@ -142,6 +142,7 @@ export function createRateGuard({ minIntervalMs, cooldownBufferMs = 5000, now = 
         finished = new Promise(resolve => { release = resolve })
         const reader = response.body.getReader()
         let ended = false
+        const complete = detectStreamEnd()
         const inspect = timing && inspectEvents(timing, () => now() - startedAt)
         const done = () => {
           if (ended) return
@@ -158,7 +159,16 @@ export function createRateGuard({ minIntervalMs, cooldownBufferMs = 5000, now = 
             try {
               const part = await reader.read()
               if (part.done) { done(); controller.close() }
-              else { inspect?.(part.value); controller.enqueue(part.value) }
+              else {
+                inspect?.(part.value)
+                const terminal = complete(part.value)
+                controller.enqueue(part.value)
+                if (terminal) {
+                  done()
+                  controller.close()
+                  void reader.cancel().catch(() => {})
+                }
+              }
             } catch (error) { done(); controller.error(error) }
           },
           cancel(reason) { done(); return reader.cancel(reason) },
@@ -196,5 +206,16 @@ function inspectEvents(timing, elapsed) {
         if (delta?.content) timing.firstTextMs ??= elapsed()
       } catch {}
     }
+  }
+}
+
+// Some gateways keep the transport open after the last OpenAI SSE event.
+// Match only a complete terminal event, including when split across chunks.
+// Limit inspection to a short suffix, independent of the size of tool output.
+function detectStreamEnd() {
+  let tail = "\n\n"
+  return bytes => {
+    tail = (tail + String.fromCharCode(...bytes.subarray(-48))).slice(-48)
+    return /\r?\n\r?\ndata: *\[DONE\] *\r?\n\r?\n$/.test(tail)
   }
 }
